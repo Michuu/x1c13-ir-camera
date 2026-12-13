@@ -5,6 +5,7 @@
 #include <acpi/acpi_bus.h>
 #include <linux/cleanup.h>
 #include <linux/device.h>
+#include <linux/dmi.h>
 #include <linux/i2c.h>
 #include <linux/mei_cl_bus.h>
 #include <linux/platform_device.h>
@@ -90,6 +91,8 @@ static const struct ipu_sensor_config ipu_supported_sensors[] = {
 	IPU_SENSOR_CONFIG("OVTI2680", 1, 331200000),
 	/* Omnivision OV8856 */
 	IPU_SENSOR_CONFIG("OVTI8856", 3, 180000000, 360000000, 720000000),
+	/* ST VD55G0 (IR), one data lane; 750 Mbit/s as in the Windows driver */
+	IPU_SENSOR_CONFIG_LANES("SMO55F0", 1, 1, 375000000),
 	/* Toshiba T4KA3 */
 	IPU_SENSOR_CONFIG("XMCC0003", 1, 321468000),
 };
@@ -102,6 +105,7 @@ static const struct ipu_property_names prop_names = {
 	.data_lanes = "data-lanes",
 	.remote_endpoint = "remote-endpoint",
 	.link_frequencies = "link-frequencies",
+	.virtual_channel = "intel,virtual-channel",
 };
 
 static const char * const ipu_vcm_types[] = {
@@ -125,7 +129,105 @@ static const struct acpi_device_id ivsc_acpi_ids[] = {
 	{ "INTC1095" },
 	{ "INTC100A" },
 	{ "INTC10CF" },
+	{ "INTC10DE" }, /* CVS LNL */
+	{ "INTC10E0" }, /* CVS ARL */
+	{ "INTC10E1" }, /* CVS PTL */
 };
+
+/*
+ * Board data for Intel CVS CSI-2 bridges that carry several sensors on one IPU port, each on its
+ * own virtual channel. None of it is in the DSDT; Windows reads it from the OEM's INF files: the
+ * bridge output rate ("LatticeBPS" of the IPU extension INF) and the sensors' "VCID". The DSDT
+ * may also omit the bridge from a sensor's _DEP; the sensors listed here are behind it anyway.
+ */
+struct ipu_cvs_sensor {
+	const char *hid;
+	u32 vc;
+};
+
+struct ipu_cvs_board {
+	u64 link_freq;			/* bridge output link frequency */
+	struct ipu_cvs_sensor sensors[IPU_MAX_PORTS];
+};
+
+static const struct ipu_cvs_board lenovo_x1c13_cvs = {
+	/* iacamera64_extension_arl_lenovo_VC.inf: LatticeVCEnabled=1, LatticeBPS=960000000 */
+	.link_freq = 480000000,
+	.sensors = {
+		{ "OVTI08F4", 0 },
+		/* _DEP lists only DSC0; vd55g0_extension_Lenovo.inf: VCID=2 */
+		{ "SMO55F0", 2 },
+	},
+};
+
+static const struct dmi_system_id ipu_cvs_boards[] = {
+	{
+		/* ThinkPad X1 Carbon Gen 13 (Arrow Lake): OV08X40 + VD55G0 behind a Lattice NX33 */
+		.matches = {
+			DMI_EXACT_MATCH(DMI_SYS_VENDOR, "LENOVO"),
+			DMI_MATCH(DMI_PRODUCT_VERSION, "ThinkPad X1 Carbon Gen 13"),
+		},
+		.driver_data = (void *)&lenovo_x1c13_cvs,
+	},
+	{ }
+};
+
+static const struct ipu_cvs_sensor *ipu_bridge_cvs_board_sensor(const char *hid,
+								 const struct ipu_cvs_board **boardp)
+{
+	const struct dmi_system_id *id = dmi_first_match(ipu_cvs_boards);
+	const struct ipu_cvs_board *board;
+	unsigned int i;
+
+	if (!id)
+		return NULL;
+
+	board = id->driver_data;
+	for (i = 0; i < ARRAY_SIZE(board->sensors) && board->sensors[i].hid; i++) {
+		if (!strcmp(board->sensors[i].hid, hid)) {
+			if (boardp)
+				*boardp = board;
+			return &board->sensors[i];
+		}
+	}
+
+	return NULL;
+}
+
+static void ipu_bridge_apply_cvs_board(struct ipu_sensor *sensor,
+				       const struct ipu_sensor_config *cfg)
+{
+	const struct ipu_cvs_sensor *bs;
+	const struct ipu_cvs_board *board;
+
+	if (!sensor->csi_dev)
+		return;
+
+	bs = ipu_bridge_cvs_board_sensor(cfg->hid, &board);
+	if (!bs)
+		return;
+
+	sensor->ivsc_link_freq[0] = board->link_freq;
+	sensor->ivsc_vc = bs->vc;
+}
+
+/* the CVS of a sensor the board data puts behind it although its _DEP does not */
+static struct acpi_device *ipu_bridge_get_board_cvs_adev(struct acpi_device *sensor_adev)
+{
+	struct acpi_device *adev;
+	unsigned int i;
+
+	if (!ipu_bridge_cvs_board_sensor(acpi_device_hid(sensor_adev), NULL))
+		return NULL;
+
+	for (i = 0; i < ARRAY_SIZE(ivsc_acpi_ids); i++) {
+		adev = acpi_dev_get_first_match_dev(ivsc_acpi_ids[i].id, NULL, -1);
+		if (adev)
+			return adev;
+	}
+
+	return NULL;
+}
 
 static struct acpi_device *ipu_bridge_get_ivsc_acpi_dev(struct acpi_device *adev)
 {
@@ -178,7 +280,12 @@ static struct device *ipu_bridge_get_ivsc_csi_dev(struct acpi_device *adev)
 		return csi_dev;
 	}
 
-	return NULL;
+	/* Intel CVS on the I2C bus, or a platform device in GPIO-only mode */
+	csi_dev = bus_find_device_by_acpi_dev(&i2c_bus_type, adev);
+	if (csi_dev)
+		return csi_dev;
+
+	return bus_find_device_by_acpi_dev(&platform_bus_type, adev);
 }
 
 static int ipu_bridge_check_ivsc_dev(struct ipu_sensor *sensor,
@@ -188,10 +295,12 @@ static int ipu_bridge_check_ivsc_dev(struct ipu_sensor *sensor,
 	struct device *csi_dev;
 
 	adev = ipu_bridge_get_ivsc_acpi_dev(sensor_adev);
+	if (!adev)
+		adev = ipu_bridge_get_board_cvs_adev(sensor_adev);
 	if (adev) {
 		csi_dev = ipu_bridge_get_ivsc_csi_dev(adev);
 		if (!csi_dev) {
-			dev_err(ADEV_DEV(adev), "Failed to find MEI CSI dev\n");
+			dev_err(ADEV_DEV(adev), "Failed to find MEI or CVS CSI dev\n");
 			acpi_dev_put(adev);
 			return -ENODEV;
 		}
@@ -349,10 +458,14 @@ static void ipu_bridge_create_fwnode_properties(
 		sensor->ivsc_sensor_ep_properties[1] =
 			PROPERTY_ENTRY_U32_ARRAY_LEN(names->data_lanes,
 						     bridge->data_lanes,
-						     sensor->lanes);
+						     sensor->sensor_lanes);
 		sensor->ivsc_sensor_ep_properties[2] =
 			PROPERTY_ENTRY_REF_ARRAY(names->remote_endpoint,
 						 sensor->ivsc_sensor_ref);
+		if (sensor->ivsc_vc)
+			sensor->ivsc_sensor_ep_properties[3] =
+				PROPERTY_ENTRY_U32(names->virtual_channel,
+						   sensor->ivsc_vc);
 
 		sensor->ivsc_ipu_ep_properties[0] =
 			PROPERTY_ENTRY_U32(names->bus_type,
@@ -364,6 +477,10 @@ static void ipu_bridge_create_fwnode_properties(
 		sensor->ivsc_ipu_ep_properties[2] =
 			PROPERTY_ENTRY_REF_ARRAY(names->remote_endpoint,
 						 sensor->ivsc_ipu_ref);
+		if (sensor->ivsc_link_freq[0])
+			sensor->ivsc_ipu_ep_properties[3] =
+				PROPERTY_ENTRY_U64_ARRAY_LEN(names->link_frequencies,
+							     sensor->ivsc_link_freq, 1);
 	} else {
 		sensor->local_ref[0] =
 			SOFTWARE_NODE_REFERENCE(&nodes[SWNODE_IPU_ENDPOINT]);
@@ -392,7 +509,7 @@ static void ipu_bridge_create_fwnode_properties(
 					V4L2_FWNODE_BUS_TYPE_CSI2_DPHY);
 	sensor->ep_properties[1] = PROPERTY_ENTRY_U32_ARRAY_LEN(
 					sensor->prop_names.data_lanes,
-					bridge->data_lanes, sensor->lanes);
+					bridge->data_lanes, sensor->sensor_lanes);
 	sensor->ep_properties[2] = PROPERTY_ENTRY_REF_ARRAY(
 					sensor->prop_names.remote_endpoint,
 					sensor->local_ref);
@@ -431,7 +548,7 @@ static void ipu_bridge_init_swnode_names(struct ipu_sensor *sensor)
 	if (sensor->csi_dev) {
 		snprintf(sensor->node_names.ivsc_sensor_port,
 			 sizeof(sensor->node_names.ivsc_sensor_port),
-			 SWNODE_GRAPH_PORT_NAME_FMT, 0);
+			 SWNODE_GRAPH_PORT_NAME_FMT, sensor->ivsc_port);
 		snprintf(sensor->node_names.ivsc_ipu_port,
 			 sizeof(sensor->node_names.ivsc_ipu_port),
 			 SWNODE_GRAPH_PORT_NAME_FMT, 1);
@@ -441,33 +558,32 @@ static void ipu_bridge_init_swnode_names(struct ipu_sensor *sensor)
 static void ipu_bridge_init_swnode_group(struct ipu_sensor *sensor)
 {
 	struct software_node *nodes = sensor->swnodes;
+	unsigned int n = 0;
 
-	sensor->group[SWNODE_SENSOR_HID] = &nodes[SWNODE_SENSOR_HID];
-	sensor->group[SWNODE_SENSOR_PORT] = &nodes[SWNODE_SENSOR_PORT];
-	sensor->group[SWNODE_SENSOR_ENDPOINT] = &nodes[SWNODE_SENSOR_ENDPOINT];
-	sensor->group[SWNODE_IPU_PORT] = &nodes[SWNODE_IPU_PORT];
-	sensor->group[SWNODE_IPU_ENDPOINT] = &nodes[SWNODE_IPU_ENDPOINT];
-	if (sensor->vcm_type)
-		sensor->group[SWNODE_VCM] =  &nodes[SWNODE_VCM];
+	memset(sensor->group, 0, sizeof(sensor->group));
+	sensor->group[n++] = &nodes[SWNODE_SENSOR_HID];
+	sensor->group[n++] = &nodes[SWNODE_SENSOR_PORT];
+	sensor->group[n++] = &nodes[SWNODE_SENSOR_ENDPOINT];
+
+	/* a sensor sharing a bridge reaches the IPU through the bridge owner's nodes */
+	if (!sensor->ivsc_owner) {
+		sensor->group[n++] = &nodes[SWNODE_IPU_PORT];
+		sensor->group[n++] = &nodes[SWNODE_IPU_ENDPOINT];
+	}
 
 	if (sensor->csi_dev) {
-		sensor->group[SWNODE_IVSC_HID] =
-					&nodes[SWNODE_IVSC_HID];
-		sensor->group[SWNODE_IVSC_SENSOR_PORT] =
-					&nodes[SWNODE_IVSC_SENSOR_PORT];
-		sensor->group[SWNODE_IVSC_SENSOR_ENDPOINT] =
-					&nodes[SWNODE_IVSC_SENSOR_ENDPOINT];
-		sensor->group[SWNODE_IVSC_IPU_PORT] =
-					&nodes[SWNODE_IVSC_IPU_PORT];
-		sensor->group[SWNODE_IVSC_IPU_ENDPOINT] =
-					&nodes[SWNODE_IVSC_IPU_ENDPOINT];
-
-		if (sensor->vcm_type)
-			sensor->group[SWNODE_VCM] = &nodes[SWNODE_VCM];
-	} else {
-		if (sensor->vcm_type)
-			sensor->group[SWNODE_IVSC_HID] = &nodes[SWNODE_VCM];
+		if (!sensor->ivsc_owner)
+			sensor->group[n++] = &nodes[SWNODE_IVSC_HID];
+		sensor->group[n++] = &nodes[SWNODE_IVSC_SENSOR_PORT];
+		sensor->group[n++] = &nodes[SWNODE_IVSC_SENSOR_ENDPOINT];
+		if (!sensor->ivsc_owner) {
+			sensor->group[n++] = &nodes[SWNODE_IVSC_IPU_PORT];
+			sensor->group[n++] = &nodes[SWNODE_IVSC_IPU_ENDPOINT];
+		}
 	}
+
+	if (sensor->vcm_type)
+		sensor->group[n++] = &nodes[SWNODE_VCM];
 }
 
 static void ipu_bridge_create_connection_swnodes(struct ipu_bridge *bridge,
@@ -505,6 +621,8 @@ static void ipu_bridge_create_connection_swnodes(struct ipu_bridge *bridge,
 						     sensor->ivsc_properties);
 		nodes[SWNODE_IVSC_SENSOR_PORT] =
 				NODE_PORT(names->ivsc_sensor_port,
+					  sensor->ivsc_owner ?
+					  &sensor->ivsc_owner->swnodes[SWNODE_IVSC_HID] :
 					  &nodes[SWNODE_IVSC_HID]);
 		nodes[SWNODE_IVSC_SENSOR_ENDPOINT] =
 				NODE_ENDPOINT(names->endpoint,
@@ -633,7 +751,7 @@ static int ipu_bridge_instantiate_ivsc(struct ipu_sensor *sensor)
 {
 	struct fwnode_handle *fwnode;
 
-	if (!sensor->csi_dev)
+	if (!sensor->csi_dev || sensor->ivsc_owner)
 		return 0;
 
 	fwnode = software_node_fwnode(&sensor->swnodes[SWNODE_IVSC_HID]);
@@ -650,12 +768,45 @@ static void ipu_bridge_unregister_sensors(struct ipu_bridge *bridge)
 	struct ipu_sensor *sensor;
 	unsigned int i;
 
-	for (i = 0; i < bridge->n_sensors; i++) {
+	for (i = bridge->n_sensors; i-- > 0;) {
 		sensor = &bridge->sensors[i];
 		software_node_unregister_node_group(sensor->group);
 		acpi_dev_put(sensor->adev);
 		put_device(sensor->csi_dev);
 		acpi_dev_put(sensor->ivsc_adev);
+	}
+}
+
+/*
+ * An earlier sensor behind the same CSI-2 bridge owns the bridge's nodes and its IPU port; this
+ * one becomes another bridge input: sink port 0 is the owner's, port 1 the bridge output,
+ * further sensors get ports 2, 3, ...
+ */
+static void ipu_bridge_share_ivsc(struct ipu_bridge *bridge,
+				  struct ipu_sensor *sensor)
+{
+	unsigned int i, port = 2;
+
+	sensor->ivsc_owner = NULL;
+	sensor->ivsc_port = 0;
+	if (!sensor->csi_dev)
+		return;
+
+	for (i = 0; i < bridge->n_sensors; i++) {
+		struct ipu_sensor *s = &bridge->sensors[i];
+
+		if (s->ivsc_adev != sensor->ivsc_adev)
+			continue;
+		if (!s->ivsc_owner)
+			sensor->ivsc_owner = s;
+		else
+			port++;
+	}
+
+	if (sensor->ivsc_owner) {
+		sensor->ivsc_port = port;
+		dev_info(bridge->dev, "%s shares CSI-2 bridge %s as its port %u\n",
+			 sensor->name, sensor->ivsc_owner->ivsc_name, port);
 	}
 }
 
@@ -689,6 +840,11 @@ static int ipu_bridge_connect_sensor(const struct ipu_sensor_config *cfg,
 		ret = ipu_bridge_check_ivsc_dev(sensor, adev);
 		if (ret)
 			goto err_put_adev;
+
+		sensor->sensor_lanes = cfg->max_lanes && cfg->max_lanes < sensor->lanes ?
+				       cfg->max_lanes : sensor->lanes;
+		ipu_bridge_share_ivsc(bridge, sensor);
+		ipu_bridge_apply_cvs_board(sensor, cfg);
 
 		ipu_bridge_create_fwnode_properties(sensor, bridge, cfg);
 		ipu_bridge_create_connection_swnodes(bridge, sensor);
@@ -768,6 +924,8 @@ static int ipu_bridge_ivsc_is_ready(void)
 				continue;
 
 			adev = ipu_bridge_get_ivsc_acpi_dev(sensor_adev);
+			if (!adev)
+				adev = ipu_bridge_get_board_cvs_adev(sensor_adev);
 			if (!adev)
 				continue;
 

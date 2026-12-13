@@ -24,6 +24,15 @@
 		.link_freqs = { __VA_ARGS__ }	\
 	}
 
+/* a sensor with fewer data lanes than the SSDB (IPU side) lane count, e.g. behind a bridge */
+#define IPU_SENSOR_CONFIG_LANES(_HID, _LANES, _NR, ...)	\
+	(const struct ipu_sensor_config) {	\
+		.hid = _HID,			\
+		.max_lanes = _LANES,		\
+		.nr_link_freqs = _NR,		\
+		.link_freqs = { __VA_ARGS__ }	\
+	}
+
 #define NODE_SENSOR(_HID, _PROPS)		\
 	(const struct software_node) {		\
 		.name = _HID,			\
@@ -102,6 +111,7 @@ struct ipu_property_names {
 	char data_lanes[11];
 	char remote_endpoint[16];
 	char link_frequencies[17];
+	char virtual_channel[22];
 };
 
 struct ipu_node_names {
@@ -117,6 +127,8 @@ struct ipu_sensor_config {
 	const char *hid;
 	const u8 nr_link_freqs;
 	const u64 link_freqs[MAX_NUM_LINK_FREQS];
+	/* data lanes of the sensor itself, if it has fewer than the SSDB lane count; 0 = SSDB */
+	const u8 max_lanes;
 };
 
 struct ipu_sensor {
@@ -134,7 +146,9 @@ struct ipu_sensor {
 	struct ipu_node_names node_names;
 
 	u8 link;
+	/* lanes at the IPU (SSDB); behind a CSI-2 bridge the sensor may use fewer */
 	u8 lanes;
+	u8 sensor_lanes;
 	u32 mclkspeed;
 	u32 rotation;
 	enum v4l2_fwnode_orientation orientation;
@@ -145,8 +159,17 @@ struct ipu_sensor {
 	struct property_entry dev_properties[5];
 	struct property_entry ipu_properties[3];
 	struct property_entry ivsc_properties[1];
-	struct property_entry ivsc_sensor_ep_properties[4];
-	struct property_entry ivsc_ipu_ep_properties[4];
+	struct property_entry ivsc_sensor_ep_properties[5];
+	struct property_entry ivsc_ipu_ep_properties[5];
+
+	/*
+	 * Several sensors behind one CSI-2 bridge (e.g. RGB + IR behind an Intel CVS): the first one
+	 * owns the bridge's nodes; the others only add a sink port (port@ivsc_port) to them.
+	 */
+	struct ipu_sensor *ivsc_owner;
+	unsigned int ivsc_port;
+	u32 ivsc_vc;			/* virtual channel the bridge gives this sensor's stream */
+	u64 ivsc_link_freq[1];		/* bridge output link frequency, 0 = as the sensor */
 
 	struct software_node_ref_args local_ref[1];
 	struct software_node_ref_args remote_ref[1];
