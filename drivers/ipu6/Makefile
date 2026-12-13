@@ -21,3 +21,5 @@ intel-ipu6-isys-y		:= ipu6-isys.o \
 				ipu6-isys-dwc-phy.o
 
 obj-$(CONFIG_VIDEO_INTEL_IPU6)	+= intel-ipu6-isys.o
+# our ipu-bridge.h (shared-bridge fields) instead of the kernel's
+NOSTDINC_FLAGS += -I$(src)/../include
